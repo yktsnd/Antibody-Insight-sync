@@ -6,6 +6,8 @@ import {
   calculateProteinProperties,
   computeDiffPositions,
   detectSequenceLiabilities,
+  getCodingSequence,
+  getCompleteVariableDomainSequence,
   numberAntibodySequence,
   translateDna,
 } from '../../domain/sequenceTools';
@@ -14,14 +16,13 @@ import type {
   LibraryPart,
   NumberingScheme,
   ProjectDataset,
-  TapReferencePackage,
 } from '../../domain/webviewTypes';
 
 interface DesignWorkspaceProps {
   project: ProjectDataset;
   parts: LibraryPart[];
-  tapReference: TapReferencePackage | null;
   initialBaseComponentId: string;
+  initialPosition?: number;
   onAddComponentToProject: (
     candidateId: string,
     label: string,
@@ -34,11 +35,34 @@ interface DesignWorkspaceProps {
   onViewBaseStructure: (compId: string) => void;
 }
 
+function defaultReplacementFor(seq: string, kind: 'AA' | 'DNA', pos: number): string {
+  const ch = seq[pos - 1]?.toUpperCase() ?? '';
+  if (kind === 'DNA') {
+    const tri = seq.slice(pos - 1, pos + 2).toUpperCase();
+    return tri === 'ATG' ? 'GCC' : 'ATG';
+  }
+  return ch === 'A' ? 'G' : 'A';
+}
+
+function defaultVariantExampleFor(seq: string, pos: number): string {
+  if (!seq) return '';
+  const p1 = Math.max(1, Math.min(seq.length, pos));
+  const wt1 = seq[p1 - 1]?.toUpperCase() || 'A';
+  const mut1 = wt1 === 'A' ? 'G' : 'A';
+  const p2 = Math.min(seq.length, p1 + 1);
+  if (p2 > p1) {
+    const wt2 = seq[p2 - 1]?.toUpperCase() || 'A';
+    const mut2 = wt2 === 'S' ? 'A' : 'S';
+    return `Single variant | ${wt1}${p1}${mut1}\nDouble variant | ${wt1}${p1}${mut1}, ${wt2}${p2}${mut2}`;
+  }
+  return `Single variant | ${wt1}${p1}${mut1}`;
+}
+
 export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   project,
   parts,
-  tapReference,
   initialBaseComponentId,
+  initialPosition,
   onAddComponentToProject,
   onOpenInSequences,
   onViewBaseStructure,
@@ -51,6 +75,11 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
       project.components.find((c) => c.id === baseCompId) ??
       project.components[0],
     [project.components, baseCompId]
+  );
+
+  const initialPosClamped = Math.max(
+    1,
+    Math.min(baseComp.sequence.length || 1, initialPosition ?? 1)
   );
 
   const [history, setHistory] = useState<string[]>([baseComp.sequence]);
@@ -67,25 +96,13 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
   const [designName, setDesignName] = useState(`${baseCandShort} · var`);
   const [designIntent, setDesignIntent] = useState('');
 
-  // Reset history when base component changes
-  React.useEffect(() => {
-    const short =
-      project.candidates.find((c) => c.id === baseComp.candidateId)?.label.split(' · ')[0] ??
-      baseComp.label;
-    setHistory([baseComp.sequence]);
-    setHistoryIndex(0);
-    setLedger([]);
-    setPreviewVariants([]);
-    setEditValue(baseComp.kind === 'DNA' ? 'TTT' : 'F');
-    setTargetCandidateId(baseComp.kind === 'AA' ? '__new__' : baseComp.candidateId);
-    setDesignName(`${short} · var`);
-  }, [baseComp.id, baseComp.kind, baseComp.candidateId, baseComp.label, baseComp.sequence, project.candidates]);
-
   // Edit controls
   const [opType, setOpType] = useState<'replace' | 'insert' | 'delete'>('replace');
-  const [editStart, setEditStart] = useState(27);
-  const [editEnd, setEditEnd] = useState(27);
-  const [editValue, setEditValue] = useState('F');
+  const [editStart, setEditStart] = useState(initialPosClamped);
+  const [editEnd, setEditEnd] = useState(initialPosClamped);
+  const [editValue, setEditValue] = useState(
+    defaultReplacementFor(baseComp.sequence, baseComp.kind, initialPosClamped)
+  );
   const [editReason, setEditReason] = useState('');
 
   // Synonymous codon tools
@@ -93,18 +110,67 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
   // CDR graft tools
   const [cdrDonorId, setCdrDonorId] = useState(
-    project.components.find((c) => c.id !== baseComp.id && c.kind === 'AA')?.id ?? ''
+    project.components.find(
+      (c) => c.id !== baseComp.id && c.kind === 'AA' && c.chainRole === baseComp.chainRole
+    )?.id ??
+      project.components.find((c) => c.id !== baseComp.id && c.kind === 'AA')?.id ??
+      ''
   );
   const [cdrScheme, setCdrScheme] = useState<NumberingScheme>('imgt');
   const [cdrRegion, setCdrRegion] = useState<'CDR1' | 'CDR2' | 'CDR3'>('CDR1');
 
   // Library part insertion
   const [selectedPartId, setSelectedPartId] = useState('');
-  const [partPos, setPartPos] = useState(1);
+  const [partPos, setPartPos] = useState(initialPosClamped);
 
   // Named variants
-  const [variantText, setVariantText] = useState('C099 reversion | I27F\nDouble scan | I27F, M52I');
+  const [variantText, setVariantText] = useState(
+    defaultVariantExampleFor(baseComp.sequence, initialPosClamped)
+  );
   const [previewVariants, setPreviewVariants] = useState<ReturnType<typeof applyNamedVariants>>([]);
+
+  // Reset history and cursor-aware defaults when base component or incoming cursor changes
+  React.useEffect(() => {
+    const short =
+      project.candidates.find((c) => c.id === baseComp.candidateId)?.label.split(' · ')[0] ??
+      baseComp.label;
+    const pos = Math.max(
+      1,
+      Math.min(
+        baseComp.sequence.length || 1,
+        baseComp.id === initialBaseComponentId ? (initialPosition ?? 1) : 1
+      )
+    );
+    setHistory([baseComp.sequence]);
+    setHistoryIndex(0);
+    setLedger([]);
+    setPreviewVariants([]);
+    setEditStart(pos);
+    setEditEnd(pos);
+    setPartPos(pos);
+    setEditValue(defaultReplacementFor(baseComp.sequence, baseComp.kind, pos));
+    setVariantText(defaultVariantExampleFor(baseComp.sequence, pos));
+    setCdrDonorId(
+      project.components.find(
+        (c) => c.id !== baseComp.id && c.kind === 'AA' && c.chainRole === baseComp.chainRole
+      )?.id ??
+        project.components.find((c) => c.id !== baseComp.id && c.kind === 'AA')?.id ??
+        ''
+    );
+    setTargetCandidateId(baseComp.kind === 'AA' ? '__new__' : baseComp.candidateId);
+    setDesignName(`${short} · var`);
+  }, [
+    baseComp.id,
+    baseComp.kind,
+    baseComp.candidateId,
+    baseComp.label,
+    baseComp.sequence,
+    baseComp.chainRole,
+    initialBaseComponentId,
+    initialPosition,
+    project.candidates,
+    project.components,
+  ]);
 
   const baseCandidate = project.candidates.find((c) => c.id === baseComp.candidateId);
   const baseStructure = project.structures.find((s) => s.componentId === baseComp.id);
@@ -223,39 +289,27 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
 
   const designEval = useMemo(() => {
     if (baseComp.kind === 'AA') {
-      const baseProps = calculateProteinProperties(baseComp.sequence.slice(0, 118), 7.4);
-      const curProps = calculateProteinProperties(currentSeq.slice(0, 118), 7.4);
+      const baseVariable = getCompleteVariableDomainSequence(baseComp.sequence, baseComp.chainRole);
+      const currentVariable = getCompleteVariableDomainSequence(currentSeq, baseComp.chainRole);
+      const baseProps = baseVariable ? calculateProteinProperties(baseVariable, 7.4) : null;
+      const curProps = currentVariable ? calculateProteinProperties(currentVariable, 7.4) : null;
       const baseRisks = detectSequenceLiabilities(baseComp.sequence, baseComp.chainRole, 'imgt').length;
       const curRisks = detectSequenceLiabilities(currentSeq, baseComp.chainRole, 'imgt').length;
-      const partnerRole = baseComp.chainRole === 'H' ? 'L' : baseComp.chainRole === 'L' ? 'H' : undefined;
-      const partner = partnerRole
-        ? project.components.find(
-            (c) => c.candidateId === baseComp.candidateId && c.kind === 'AA' && c.chainRole === partnerRole
-          )
-        : undefined;
-      let sfvcsp: { val: number; pct: number | null } | null = null;
-      if (partner) {
-        const partnerCharge = calculateProteinProperties(partner.sequence.slice(0, 107), 7.4).netCharge;
-        const val = Math.round(curProps.netCharge * partnerCharge * 100) / 100;
-        const dist = tapReference?.distributions.find((d) => d.metric === 'SFvCSP');
-        let pct: number | null = null;
-        if (dist && dist.members.length > 0) {
-          const le = dist.members.filter((m) => m.value <= val).length;
-          pct = Math.max(1, Math.min(99, Math.round((le / dist.members.length) * 100)));
-        }
-        sfvcsp = { val, pct };
-      }
-      return { kind: 'AA' as const, baseProps, curProps, baseRisks, curRisks, sfvcsp };
+      return { kind: 'AA' as const, baseProps, curProps, baseRisks, curRisks };
     }
-    const gcCount = (currentSeq.toUpperCase().match(/[GC]/g) ?? []).length;
-    const gcPct = currentSeq.length > 0 ? Math.round((gcCount / currentSeq.length) * 1000) / 10 : 0;
-    const cds = baseComp.features?.find((f) => f.type === 'CDS');
-    const codingSlice = cds ? currentSeq.slice(cds.start - 1, cds.end) : currentSeq;
-    const cai = calculateHumanCai(codingSlice);
-    const trans = translateDna(codingSlice);
-    const internalStop = trans.slice(0, -1).includes('*');
+    const validDna = /^[ACGT]+$/i.test(currentSeq);
+    const gcCount = validDna ? (currentSeq.toUpperCase().match(/[GC]/g) ?? []).length : 0;
+    const gcPct = validDna && currentSeq.length > 0
+      ? Math.round((gcCount / currentSeq.length) * 1000) / 10
+      : null;
+    const codingSlice = getCodingSequence({ ...baseComp, sequence: currentSeq });
+    const cai = codingSlice ? calculateHumanCai(codingSlice) : null;
+    const trans = codingSlice ? translateDna(codingSlice) : '';
+    const internalStop = codingSlice
+      ? (trans.endsWith('*') ? trans.slice(0, -1) : trans).includes('*')
+      : null;
     return { kind: 'DNA' as const, gcPct, cai, internalStop };
-  }, [baseComp, currentSeq, project.components, tapReference]);
+  }, [baseComp, currentSeq]);
 
   const [diffChunk, setDiffChunk] = useState<number>(() =>
     typeof window !== 'undefined' && window.innerWidth <= 640 ? 20 : 30
@@ -670,38 +724,44 @@ export const DesignWorkspace: React.FC<DesignWorkspaceProps> = ({
               >
                 Risk {designEval.baseRisks}→{designEval.curRisks}
               </span>
-              <span className="text-[var(--secondary)]">
-                Charge {designEval.baseProps.netCharge}→<strong>{designEval.curProps.netCharge}</strong>
-              </span>
-              <span className="text-[var(--secondary)]">
-                GRAVY {designEval.baseProps.gravy}→<strong>{designEval.curProps.gravy}</strong>
-              </span>
-              <span className="text-[var(--secondary)]">
-                pI {designEval.baseProps.theoreticalPi}→<strong>{designEval.curProps.theoreticalPi}</strong>
-              </span>
-              {designEval.sfvcsp && (
-                <span className="text-[var(--accent)] font-semibold ml-auto">
-                  SFvCSP {designEval.sfvcsp.val}
-                  {designEval.sfvcsp.pct ? ` (P${designEval.sfvcsp.pct})` : ''}
-                </span>
+              {designEval.baseProps?.valid && designEval.curProps?.valid ? (
+                <>
+                  <span className="text-[var(--secondary)]">
+                    Charge {designEval.baseProps.netCharge.toFixed(2)}→<strong>{designEval.curProps.netCharge.toFixed(2)}</strong>
+                  </span>
+                  <span className="text-[var(--secondary)]">
+                    GRAVY {designEval.baseProps.gravy.toFixed(3)}→<strong>{designEval.curProps.gravy.toFixed(3)}</strong>
+                  </span>
+                  <span className="text-[var(--secondary)]">
+                    pI {designEval.baseProps.theoreticalPi?.toFixed(2) ?? '—'}→<strong>{designEval.curProps.theoreticalPi?.toFixed(2) ?? '—'}</strong>
+                  </span>
+                </>
+              ) : (
+                <span className="text-[var(--secondary)]">Complete IMGT variable domain unavailable</span>
               )}
             </>
           ) : (
             <>
               <span className="text-[var(--secondary)]">
-                GC <strong>{designEval.gcPct}%</strong>
+                GC <strong>{designEval.gcPct === null ? '—' : `${designEval.gcPct}%`}</strong>
               </span>
               <span className="text-[var(--secondary)]">
-                CAI <strong>{designEval.cai}</strong>
+                <span title="CAI is calculated in Python with the local, checksummed reference; this browser build does not bundle that dataset.">
+                  CAI <strong>{designEval.cai ?? '—'}</strong>
+                </span>
               </span>
               <span
                 className={
-                  designEval.internalStop
+                  designEval.internalStop === null
+                    ? 'text-[var(--secondary)]'
+                    : designEval.internalStop
                     ? 'font-semibold text-[var(--danger)]'
                     : 'font-semibold text-[var(--accent)]'
                 }
               >
-                {designEval.internalStop ? '! Stop' : 'ORF OK'}
+                {designEval.internalStop === null
+                  ? 'CDS required'
+                  : designEval.internalStop ? '! Stop' : 'ORF OK'}
               </span>
             </>
           )}

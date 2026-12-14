@@ -11,19 +11,23 @@ import {
 } from './components/webview/WebViewDialogs';
 import {
   aaPosToDnaPos,
-  calculateProteinProperties,
+  areComponentsComparable,
   dnaPosToAaPos,
   formatFasta,
+  mapPositionOnComponentSwitch,
   numberAntibodySequence,
   parseFastaText,
   parseGenBankText,
-  parseMeasurementDelimitedText,
+  parseMeasurementDelimitedTextDetailed,
 } from './domain/sequenceTools';
 import { parsePdbText } from './domain/structuralAlignment';
+import { loadLocalProject, saveLocalProject } from './domain/localProjectStore';
 import {
+  buildFastaImportBatch,
   createInitialLibraryParts,
   createPublicMaturationProject,
   createSyntheticExampleProject,
+  isProjectDataset,
   makeAntibodyDerivedMetrics,
 } from './domain/webviewData';
 import type {
@@ -48,10 +52,8 @@ function loadSavedProject(): ProjectDataset {
   try {
     const raw = localStorage.getItem(PROJECT_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as ProjectDataset;
-      if (parsed?.candidates?.length && parsed?.components?.length) {
-        return parsed;
-      }
+      const parsed: unknown = JSON.parse(raw);
+      if (isProjectDataset(parsed)) return parsed;
     }
   } catch {
     // ignore storage errors
@@ -92,6 +94,8 @@ export function App() {
   const [tab, setTab] = useState<WorkspaceTab>('project');
 
   const [project, setProject] = useState<ProjectDataset>(() => loadSavedProject());
+  const [projectHydrated, setProjectHydrated] = useState(false);
+  const [projectGeneration, setProjectGeneration] = useState(0);
   const [selectedComponentId, setSelectedComponentId] = useState(
     project.defaultComponentId
   );
@@ -111,14 +115,12 @@ export function App() {
 
   const [selectedMetric, setSelectedMetric] = useState(project.defaultMetric);
   const [visibleMetrics, setVisibleMetrics] = useState<string[]>(() => {
-    const base = project.defaultMetric ? [project.defaultMetric] : [];
-    const hasSfvcsp = project.measurements.some((m) => m.metric === 'SFvCSP');
-    if (hasSfvcsp && !base.includes('SFvCSP')) base.push('SFvCSP');
-    return base;
+    return project.defaultMetric ? [project.defaultMetric] : [];
   });
   const [hiddenPanes, setHiddenPanes] = useState<PaneId[]>([]);
   const [maximizedPane, setMaximizedPane] = useState<PaneId | null>(null);
   const [dialog, setDialog] = useState<ActiveDialog>(null);
+  const [designInitialPos, setDesignInitialPos] = useState<number>(project.defaultPosition);
   const [menuOpen, setMenuOpen] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [statusMessage, setStatusMessage] = useState('Ready');
@@ -196,6 +198,7 @@ export function App() {
   }, [libraryParts]);
 
   useEffect(() => {
+    if (!projectHydrated) return;
     try {
       const serializable: ProjectDataset = {
         ...project,
@@ -206,7 +209,7 @@ export function App() {
     } catch {
       // ignore storage quota errors
     }
-  }, [project]);
+  }, [project, projectHydrated]);
 
   // Load TAP-2 664 clinical-stage Fv reference package once
   useEffect(() => {
@@ -250,53 +253,71 @@ export function App() {
       activeComponent.chainRole,
       scheme
     );
-    return nums.find((r) => r.seqPos === position);
+    return nums.find((r) => r.seqPos === position && r.region !== 'Unassigned');
   }, [activeComponent, position, scheme]);
 
   const loadProjectDataset = (next: ProjectDataset) => {
     setProject(next);
+    setProjectGeneration((generation) => generation + 1);
     setSelectedComponentId(next.defaultComponentId);
     setCompareComponentId(next.defaultCompareComponentId ?? '');
-    setPosition(next.defaultPosition);
+    const defaultComponent = next.components.find((component) => component.id === next.defaultComponentId);
+    setPosition(Math.max(1, Math.min(defaultComponent?.sequence.length ?? 1, next.defaultPosition || 1)));
     setSelectedMetric(next.defaultMetric);
     const metrics = Array.from(new Set(next.measurements.map((m) => m.metric)));
     const vis = next.defaultMetric ? [next.defaultMetric] : metrics.slice(0, 1);
-    if (metrics.includes('SFvCSP') && !vis.includes('SFvCSP')) vis.push('SFvCSP');
     setVisibleMetrics(vis);
     setShowOverlay(false);
+    setShowDomains(true);
+    setScheme('imgt');
+    setInterfacePositions([]);
     setInspectedRefSnapshot(null);
+    setHiddenPanes([]);
     setMaximizedPane(null);
+    setDialog(null);
+    setCustomPdbCache({});
     setTab('project');
     setStatusMessage(`Loaded ${next.title}`);
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadLocalProject()
+      .then((stored) => {
+        if (!cancelled && isProjectDataset(stored)) loadProjectDataset(stored);
+      })
+      .catch(() => {
+        // The synchronous localStorage snapshot remains available as a fallback.
+      })
+      .finally(() => {
+        if (!cancelled) setProjectHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!projectHydrated) return;
+    void saveLocalProject(project).catch((error: unknown) => {
+      const detail = error instanceof Error ? error.message : String(error);
+      setStatusMessage(`Local save failed; export the project JSON. ${detail}`);
+    });
+  }, [project, projectHydrated]);
 
   const handleSelectComponent = (compId: string) => {
     const nextComp = project.components.find((c) => c.id === compId);
     if (!nextComp) return;
     setInspectedRefSnapshot(null);
     setSelectedComponentId(compId);
-    setPosition((prev) => Math.max(1, Math.min(nextComp.sequence.length, prev)));
+    setPosition(mapPositionOnComponentSwitch(activeComponent, nextComp, position));
+    setStatusMessage('Ready');
 
-    // Keep same-kind/same-role comparison when switching components; never compare AA against DNA
+    // Enforce scientifically comparable pairings (same molecule kind and chain role)
     const curCompare = project.components.find((c) => c.id === compareComponentId);
-    if (compareComponentId === compId || (curCompare && curCompare.kind !== nextComp.kind)) {
-      const sibling = nextComp.chainRole
-        ? project.components.find(
-            (c) =>
-              c.id !== compId &&
-              c.kind === nextComp.kind &&
-              c.chainRole === nextComp.chainRole
-          )
-        : undefined;
+    if (!curCompare || !areComponentsComparable(nextComp, curCompare)) {
+      const sibling = project.components.find((c) => areComponentsComparable(nextComp, c));
       setCompareComponentId(sibling?.id ?? '');
-    } else if (!compareComponentId && nextComp.chainRole) {
-      const sibling = project.components.find(
-        (c) =>
-          c.id !== compId &&
-          c.kind === nextComp.kind &&
-          c.chainRole === nextComp.chainRole
-      );
-      if (sibling) setCompareComponentId(sibling.id);
     }
   };
 
@@ -305,6 +326,15 @@ export function App() {
       project.components.find((c) => c.candidateId === candidateId && c.kind === 'AA') ??
       project.components.find((c) => c.candidateId === candidateId);
     if (first) handleSelectComponent(first.id);
+  };
+
+  const handleSwapCompare = () => {
+    if (!compareComponent || !areComponentsComparable(activeComponent, compareComponent)) return;
+    setInspectedRefSnapshot(null);
+    setSelectedComponentId(compareComponent.id);
+    setCompareComponentId(activeComponent.id);
+    setPosition(mapPositionOnComponentSwitch(activeComponent, compareComponent, position));
+    setStatusMessage(`Swapped active sequence to ${compareComponent.label}`);
   };
 
   const handleInspectAlignedReference = () => {
@@ -336,9 +366,10 @@ export function App() {
     );
     if (!dnaComp) return;
     const dnaPos = aaPosToDnaPos(dnaComp, aaPos, activeComponent.sequence);
+    const siblingDna = project.components.find((c) => areComponentsComparable(dnaComp, c));
     setInspectedRefSnapshot(null);
     setSelectedComponentId(dnaComp.id);
-    setCompareComponentId('');
+    setCompareComponentId(siblingDna?.id ?? '');
     setPosition(dnaPos ?? 1);
     setStatusMessage(
       `${activeComponent.sequence[aaPos - 1] ?? ''}${aaPos} → ${dnaComp.label} ${dnaPos ?? 1} bp`
@@ -354,18 +385,13 @@ export function App() {
     const mapped = dnaPosToAaPos(activeComponent, dnaPos, protComp.sequence);
     setInspectedRefSnapshot(null);
     setSelectedComponentId(protComp.id);
-    const sibling = project.components.find(
-      (c) =>
-        c.id !== protComp.id &&
-        c.kind === protComp.kind &&
-        c.chainRole === protComp.chainRole
-    );
+    const sibling = project.components.find((c) => areComponentsComparable(protComp, c));
     setCompareComponentId(sibling?.id ?? '');
     setPosition(mapped?.aaPos ?? 1);
     setStatusMessage(
       mapped
         ? `${mapped.codon} → ${protComp.label} ${mapped.aa}${mapped.aaPos}`
-        : protComp.label
+        : `${activeComponent.label} → ${protComp.label}`
     );
   };
 
@@ -406,7 +432,7 @@ export function App() {
     a.href = url;
     a.download = `${project.id}.fasta`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setStatusMessage(`Exported ${project.components.length} sequences to FASTA`);
   };
 
@@ -434,7 +460,7 @@ export function App() {
     a.href = url;
     a.download = `${project.id}-results.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setStatusMessage(`Exported ${project.measurements.length} measurements to CSV`);
   };
 
@@ -446,7 +472,7 @@ export function App() {
     a.href = url;
     a.download = `${project.id}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setStatusMessage(`Exported ${project.id}.json`);
   };
 
@@ -460,22 +486,20 @@ export function App() {
         {
           id: 'cand-1',
           label: 'Candidate 1',
-          format: 'IgG / Fab',
         },
       ],
       components: [
         {
-          id: 'cand-1-h',
+          id: 'cand-1-sequence',
           candidateId: 'cand-1',
-          label: 'Heavy chain',
+          label: 'Sequence',
           kind: 'AA',
-          chainRole: 'H',
-          sequence: 'EVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTISRDNSKNTLYLQMNSLRAEDTAVYYCAKWGQGTLVTVSS',
+          sequence: '',
         },
       ],
       measurements: [],
       structures: [],
-      defaultComponentId: 'cand-1-h',
+      defaultComponentId: 'cand-1-sequence',
       defaultPosition: 1,
       defaultMetric: '',
     });
@@ -495,8 +519,11 @@ export function App() {
     }
     const ts = Date.now();
     const dnaId = `gb-dna-${ts}`;
-    const cds = parsed.features.find((f) => f.type === 'CDS');
-    const protId = cds?.translation ? `gb-aa-${ts}` : undefined;
+    const verifiedCds = parsed.features.filter(
+      (feature) => feature.type === 'CDS' && feature.translationVerified && feature.verifiedTranslation
+    );
+    const cds = verifiedCds.length === 1 ? verifiedCds[0] : undefined;
+    const protId = cds ? `gb-aa-${ts}` : undefined;
     const newComps: ProjectDataset['components'] = [
       {
         id: dnaId,
@@ -509,14 +536,13 @@ export function App() {
         linkedProteinComponentId: protId,
       },
     ];
-    if (cds?.translation && protId) {
+    if (cds?.verifiedTranslation && protId) {
       newComps.push({
         id: protId,
         candidateId,
-        label: `${parsed.label} (CDS)`,
+        label: cds.label,
         kind: 'AA',
-        chainRole: /light|vl|kappa|lambda/i.test(parsed.label) ? 'L' : 'H',
-        sequence: cds.translation,
+        sequence: cds.verifiedTranslation,
         linkedCodingComponentId: dnaId,
       });
     }
@@ -532,9 +558,10 @@ export function App() {
   };
 
   const importMeasurementsPayload = (text: string) => {
-    const parsed = parseMeasurementDelimitedText(text, project.candidates);
+    const parsedResult = parseMeasurementDelimitedTextDetailed(text, project.candidates);
+    const parsed = parsedResult.rows;
     if (parsed.length === 0) {
-      setStatusMessage('No matching rows');
+      setStatusMessage(parsedResult.error ?? 'No matching rows');
       return;
     }
     const ts = Date.now();
@@ -556,7 +583,11 @@ export function App() {
     });
     if (newMetrics[0]) setSelectedMetric(newMetrics[0]);
     setTab('project');
-    setStatusMessage(`Imported ${obs.length} measurements`);
+    setStatusMessage(
+      parsedResult.skippedRows > 0
+        ? `Imported ${obs.length} measurements; skipped ${parsedResult.skippedRows} invalid or unmatched rows`
+        : `Imported ${obs.length} measurements`
+    );
   };
 
   const handleWorkspaceDrop = async (e: React.DragEvent<HTMLDivElement>) => {
@@ -570,8 +601,9 @@ export function App() {
       const text = await file.text();
       if (lower.endsWith('.json') || lower.endsWith('.aip')) {
         try {
-          const parsed = JSON.parse(text) as ProjectDataset;
-          if (parsed?.candidates && parsed?.components) loadProjectDataset(parsed);
+          const parsed: unknown = JSON.parse(text);
+          if (isProjectDataset(parsed)) loadProjectDataset(parsed);
+          else setStatusMessage('Invalid project JSON structure');
         } catch {
           setStatusMessage('Invalid JSON');
         }
@@ -581,6 +613,10 @@ export function App() {
         importMeasurementsPayload(text);
       } else if (lower.endsWith('.pdb') || lower.endsWith('.ent')) {
         const parsed = parsePdbText(text);
+        if (parsed.chains.length === 0) {
+          setStatusMessage(`No polymer chains found in ${file.name}`);
+          continue;
+        }
         const chain =
           parsed.chains.includes(activeComponent.chainRole ?? 'H')
             ? (activeComponent.chainRole ?? 'H')
@@ -601,6 +637,7 @@ export function App() {
               origin: 'Experimental',
               chain,
               defaultStyle: 'Cartoon',
+              embeddedPdb: text,
             },
           ],
         }));
@@ -608,48 +645,40 @@ export function App() {
       } else if (lower.endsWith('.fasta') || lower.endsWith('.fa') || lower.endsWith('.txt')) {
         const entries = parseFastaText(text);
         if (entries.length === 0) continue;
-        const candId = `cand-drop-${Date.now()}`;
-        const candLabel = file.name.replace(/\.(fasta|fa|txt)$/i, '');
-        const newComps = entries.map((entry, idx) => {
-          const h = entry.header.toLowerCase();
-          const role: 'H' | 'L' | undefined =
-            entry.kind === 'AA'
-              ? h.includes('light') || h.includes('vl') || h.includes('lc')
-                ? 'L'
-                : 'H'
-              : undefined;
-          return {
-            id: `comp-drop-${Date.now()}-${idx}`,
-            candidateId: candId,
-            label: entry.header.slice(0, 28),
-            kind: entry.kind,
-            chainRole: role,
-            sequence: entry.sequence,
-          };
+        const batch = buildFastaImportBatch(entries, {
+          targetCandidateId: '__auto__',
+          fallbackLabel: file.name.replace(/\.(fasta|fa|txt)$/i, ''),
+          kindOverride: 'auto',
         });
-        const newMeas: MeasurementObservation[] = [];
-        const heavy = newComps.find((c) => c.kind === 'AA' && c.chainRole === 'H');
-        if (heavy && heavy.sequence.length >= 90) {
-          const props = calculateProteinProperties(heavy.sequence.slice(0, 120), 7.4);
-          newMeas.push(
-            { id: `m-g-${Date.now()}`, candidateId: candId, metric: 'VH Hydropathy (GRAVY)', value: props.gravy, unit: 'GRAVY', kind: 'CALC' },
-            { id: `m-c-${Date.now()}`, candidateId: candId, metric: 'VH Net charge (pH 7.4)', value: props.netCharge, unit: 'e', kind: 'CALC' },
-            { id: `m-p-${Date.now()}`, candidateId: candId, metric: 'VH pI', value: props.theoreticalPi, unit: 'pI', kind: 'CALC' }
-          );
-        }
+        if (batch.components.length === 0) continue;
+        const newMetrics = Array.from(new Set(batch.measurements.map((m) => m.metric)));
         setProject((prev) => ({
           ...prev,
-          candidates: [...prev.candidates, { id: candId, label: candLabel }],
-          components: [...prev.components, ...newComps],
-          measurements: [...prev.measurements, ...newMeas],
+          candidates: [...prev.candidates, ...batch.candidates],
+          components: [...prev.components, ...batch.components],
+          measurements: [...prev.measurements, ...batch.measurements],
         }));
-        setSelectedComponentId(newComps[0].id);
+        if (newMetrics.length > 0) {
+          setVisibleMetrics((prev) => Array.from(new Set([...prev, ...newMetrics])));
+          setSelectedMetric((cur) => cur || newMetrics[0]);
+        }
+        setSelectedComponentId(batch.components[0].id);
         setPosition(1);
         setTab('project');
-        setStatusMessage(`Imported ${newComps.length} seq`);
+        setStatusMessage(
+          `Imported ${batch.components.length} seq${batch.candidates.length > 1 ? ` (${batch.candidates.length} candidates)` : ''}`
+        );
       }
     }
   };
+
+  if (!projectHydrated) {
+    return (
+      <main className="flex min-h-screen items-center justify-center text-sm text-[var(--secondary)]">
+        Restoring local workspace…
+      </main>
+    );
+  }
 
   return (
     <div
@@ -691,7 +720,10 @@ export function App() {
             type="button"
             role="tab"
             aria-selected={tab === 'design'}
-            onClick={() => setTab('design')}
+            onClick={() => {
+              setDesignInitialPos(position);
+              setTab('design');
+            }}
           >
             Design
           </button>
@@ -728,9 +760,11 @@ export function App() {
               if (!f) return;
               void f.text().then((txt) => {
                 try {
-                  const parsed = JSON.parse(txt) as ProjectDataset;
-                  if (parsed?.candidates && parsed?.components) {
+                  const parsed: unknown = JSON.parse(txt);
+                  if (isProjectDataset(parsed)) {
                     loadProjectDataset(parsed);
+                  } else {
+                    setStatusMessage('Invalid project JSON structure');
                   }
                 } catch {
                   setStatusMessage('Invalid project JSON file');
@@ -888,15 +922,18 @@ export function App() {
           {isVisible('antibodies') && (
             <div style={{ gridColumn: maximizedPane ? '1' : '1', gridRow: maximizedPane ? '1' : '1', minWidth: 0, minHeight: 0, display: 'flex' }}>
               <AntibodiesPane
+                key={projectGeneration}
                 project={project}
                 selectedComponentId={activeComponent.id}
                 selectedCandidateId={activeComponent.candidateId}
+                compareCandidateId={compareComponent?.candidateId}
                 visibleMetrics={visibleMetrics}
                 theme={theme}
                 tapReference={tapReference}
                 isMaximized={maximizedPane === 'antibodies'}
                 onSelectComponent={handleSelectComponent}
                 onOpenColumns={() => setDialog({ type: 'columns' })}
+                onOpenRecords={() => setDialog({ type: 'records' })}
                 onOpenCandidateDetails={(cand) =>
                   setDialog({ type: 'candidateDetails', candidate: cand })
                 }
@@ -922,6 +959,7 @@ export function App() {
           {isVisible('sequences') && (
             <div style={{ gridColumn: maximizedPane ? '1' : '3', gridRow: maximizedPane ? '1' : '1', minWidth: 0, minHeight: 0, display: 'flex' }}>
               <SequencesPane
+                key={projectGeneration}
                 project={project}
                 component={activeComponent}
                 compareComponent={compareComponent}
@@ -933,12 +971,15 @@ export function App() {
                 isMaximized={maximizedPane === 'sequences'}
                 interfaceSeqPositions={interfacePositions}
                 onChangePosition={setPosition}
+                onSelectComponent={handleSelectComponent}
                 onChangeCompare={setCompareComponentId}
+                onSwapCompare={handleSwapCompare}
                 onChangeScheme={setScheme}
                 onToggleDomains={() => setShowDomains((p) => !p)}
                 onInspectAlignedReference={handleInspectAlignedReference}
                 onOpenInDesign={(compId) => {
                   setSelectedComponentId(compId);
+                  setDesignInitialPos(position);
                   setTab('design');
                 }}
                 onJumpToLinkedDna={handleJumpToLinkedDna}
@@ -965,6 +1006,7 @@ export function App() {
           {isVisible('plots') && (
             <div style={{ gridColumn: maximizedPane ? '1' : '1', gridRow: maximizedPane ? '1' : '3', minWidth: 0, minHeight: 0, display: 'flex' }}>
               <PlotsPane
+                key={projectGeneration}
                 project={project}
                 selectedCandidateId={activeComponent.candidateId}
                 selectedMetric={selectedMetric}
@@ -986,6 +1028,7 @@ export function App() {
           {isVisible('structures') && (
             <div style={{ gridColumn: maximizedPane ? '1' : '3', gridRow: maximizedPane ? '1' : '3', minWidth: 0, minHeight: 0, display: 'flex' }}>
               <StructuresPane
+                key={projectGeneration}
                 project={project}
                 component={activeComponent}
                 compareComponent={compareComponent}
@@ -999,6 +1042,7 @@ export function App() {
                 onOpenStructureValues={(binding, sapTotal) =>
                   setDialog({ type: 'structureValues', binding, sapTotal })
                 }
+                onOpenImport={() => setDialog({ type: 'import' })}
                 onToggleMaximize={() =>
                   setMaximizedPane((p) => (p === 'structures' ? null : 'structures'))
                 }
@@ -1013,6 +1057,7 @@ export function App() {
       {/* Library Workspace Tab */}
       {tab === 'library' && (
         <LibraryWorkspace
+          key={projectGeneration}
           project={project}
           parts={libraryParts}
           onAddPart={(part) => {
@@ -1045,6 +1090,7 @@ export function App() {
           onCompareInSequences={(part, targetCompId) => {
             const tempId = `lib-cmp-${part.id}`;
             setProject((prev) => {
+              const targetComp = prev.components.find((c) => c.id === targetCompId);
               const withoutTemp = prev.components.filter((c) => c.id !== tempId);
               return {
                 ...prev,
@@ -1055,6 +1101,7 @@ export function App() {
                     candidateId: prev.candidates[0]?.id ?? 'c099',
                     label: `Library: ${part.name}`,
                     kind: part.kind,
+                    chainRole: targetComp?.chainRole,
                     sequence: part.sequence,
                   },
                 ],
@@ -1090,10 +1137,11 @@ export function App() {
       {/* Design EXT Tab */}
       {tab === 'design' && (
         <DesignWorkspace
+          key={projectGeneration}
           project={project}
           parts={libraryParts}
-          tapReference={tapReference}
           initialBaseComponentId={activeComponent.id}
+          initialPosition={designInitialPos}
           onAddComponentToProject={(candidateId, label, kind, sequence, note, baseComponentId) => {
             const baseComp =
               project.components.find((c) => c.id === baseComponentId) ?? activeComponent;
@@ -1169,9 +1217,7 @@ export function App() {
                 measurements: [...prev.measurements, ...derived],
                 structures: [...prev.structures, ...newStructures],
               }));
-              setVisibleMetrics((prev) =>
-                prev.includes('SFvCSP') ? prev : [...prev, 'SFvCSP']
-              );
+              setVisibleMetrics((prev) => [...new Set([...prev, ...derived.map((item) => item.metric)])]);
               setSelectedComponentId(newCompId);
               setCompareComponentId(baseComp.id);
               setTab('project');
@@ -1212,8 +1258,14 @@ export function App() {
       {/* Footer */}
       <footer className="wv-footer">
         <span id="activeContext">
-          {activeCandidate?.label} · {activeComponent.label} · pos {position} (
-          {activeComponent.sequence[position - 1]})
+          {activeCandidate?.label} · {activeComponent.label} ·{' '}
+          {activeComponent.sequence.length > 0 ? (
+            <>
+              pos {position} ({activeComponent.sequence[position - 1] ?? '—'})
+            </>
+          ) : (
+            'empty'
+          )}
           {activeNumbered
             ? ` · ${scheme.toUpperCase()} ${activeNumbered.schemePos} (${activeNumbered.region})`
             : ''}
@@ -1225,6 +1277,7 @@ export function App() {
 
       {/* Modal Dialogs */}
       <WebViewDialogs
+        key={projectGeneration}
         dialog={dialog}
         project={project}
         allMetrics={allMetrics}
@@ -1275,8 +1328,18 @@ export function App() {
               { ...obs, id: `obs-${Date.now()}` },
             ],
           }));
+          setVisibleMetrics((prev) =>
+            prev.includes(obs.metric) ? prev : [...prev, obs.metric]
+          );
           setSelectedMetric(obs.metric);
           setStatusMessage(`Added ${obs.metric} = ${obs.value} ${obs.unit}`);
+        }}
+        onDeleteMeasurement={(id) => {
+          setProject((prev) => ({
+            ...prev,
+            measurements: prev.measurements.filter((m) => m.id !== id),
+          }));
+          setStatusMessage('Removed measurement record');
         }}
         onAddBookmark={(name) => {
           setBookmarks((prev) => [
@@ -1297,36 +1360,76 @@ export function App() {
           setStatusMessage(`Saved bookmark "${name}"`);
         }}
         onRestoreBookmark={(bm) => {
-          if (bm.projectId !== project.id) {
-            loadProjectDataset(
-              bm.projectId === 'synthetic-example'
-                ? createSyntheticExampleProject()
-                : createPublicMaturationProject()
-            );
+          const targetProject = bm.projectId === project.id
+            ? project
+            : bm.projectId === 'synthetic-example'
+              ? createSyntheticExampleProject()
+              : bm.projectId === 'public-maturation-pair'
+                ? createPublicMaturationProject()
+                : null;
+          if (!targetProject) {
+            setStatusMessage(`Bookmark "${bm.name}" belongs to an unavailable project`);
+            return;
           }
+          const component = targetProject.components.find((item) => item.id === bm.componentId);
+          if (!component) {
+            setStatusMessage(`Bookmark "${bm.name}" no longer matches its sequence`);
+            return;
+          }
+          const compare = targetProject.components.find((item) => item.id === bm.compareComponentId);
+          if (targetProject.id !== project.id) loadProjectDataset(targetProject);
           setSelectedComponentId(bm.componentId);
-          setCompareComponentId(bm.compareComponentId ?? '');
-          setPosition(bm.position);
-          setSelectedMetric(bm.metric);
+          setCompareComponentId(compare && areComponentsComparable(component, compare) ? compare.id : '');
+          setPosition(Math.max(1, Math.min(component.sequence.length || 1, bm.position || 1)));
+          setSelectedMetric(targetProject.measurements.some((row) => row.metric === bm.metric)
+            ? bm.metric
+            : targetProject.defaultMetric);
           setShowDomains(bm.showDomains);
-          setShowOverlay(bm.showOverlay);
+          setShowOverlay(Boolean(compare) && bm.showOverlay);
           setStatusMessage(`Restored bookmark "${bm.name}"`);
         }}
         onDeleteBookmark={(id) =>
           setBookmarks((prev) => prev.filter((b) => b.id !== id))
         }
-        onImportFasta={(candidateId, label, kind: SequenceKind, sequence) => {
-          const newId = `imp-${Date.now()}`;
+        onImportFasta={(candidateId, label, kind, rawText) => {
+          const entries = parseFastaText(rawText);
+          if (entries.length === 0) {
+            setStatusMessage('Invalid FASTA sequence');
+            return;
+          }
+          const batch = buildFastaImportBatch(entries, {
+            targetCandidateId: candidateId,
+            fallbackLabel: label,
+            kindOverride: kind,
+          });
+          if (batch.components.length === 0) return;
+          const newMetrics = Array.from(new Set(batch.measurements.map((m) => m.metric)));
+          const firstNewComp = batch.components[0];
+          const sameRoleExisting = project.components.find((c) =>
+            areComponentsComparable(firstNewComp, c)
+          );
+          const sameRoleInBatch = batch.components.find((c) =>
+            areComponentsComparable(firstNewComp, c)
+          );
           setProject((prev) => ({
             ...prev,
-            components: [
-              ...prev.components,
-              { id: newId, candidateId, label, kind, sequence },
-            ],
+            candidates: [...prev.candidates, ...batch.candidates],
+            components: [...prev.components, ...batch.components],
+            measurements: [...prev.measurements, ...batch.measurements],
           }));
-          setSelectedComponentId(newId);
+          if (newMetrics.length > 0) {
+            setVisibleMetrics((prev) => Array.from(new Set([...prev, ...newMetrics])));
+            setSelectedMetric((cur) => cur || newMetrics[0]);
+          }
+          setSelectedComponentId(firstNewComp.id);
+          setCompareComponentId(sameRoleExisting?.id ?? sameRoleInBatch?.id ?? '');
           setPosition(1);
-          setStatusMessage(`Imported ${label} (${sequence.length} ${kind})`);
+          setTab('project');
+          setStatusMessage(
+            batch.candidates.length > 0
+              ? `Imported ${batch.components.length} seq (${batch.candidates.length} candidate${batch.candidates.length > 1 ? 's' : ''})`
+              : `Imported ${batch.components.length} seq (${firstNewComp.sequence.length} ${firstNewComp.kind})`
+          );
         }}
         onImportGenBank={(candidateId, text) => {
           importGenBankPayload(candidateId, text);
@@ -1337,6 +1440,11 @@ export function App() {
         onImportPdb={(componentId, label, chain, pdbText) => {
           const comp = project.components.find((c) => c.id === componentId);
           if (!comp) return;
+          const parsedPdb = parsePdbText(pdbText);
+          if (!parsedPdb.chains.includes(chain)) {
+            setStatusMessage(`Chain ${chain} is not present in ${label}`);
+            return;
+          }
           const memUrl = `mem://imported-${Date.now()}.pdb`;
           setCustomPdbCache((prev) => ({ ...prev, [memUrl]: pdbText }));
           setProject((prev) => ({
@@ -1352,6 +1460,7 @@ export function App() {
                 origin: 'Experimental',
                 chain,
                 defaultStyle: 'Cartoon',
+                embeddedPdb: pdbText,
               },
             ],
           }));
